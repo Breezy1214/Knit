@@ -13,10 +13,8 @@ export type DeepSearchOptions = Types.DeepSearchOptions
 
 local defaultOptions: KnitClientOptions = {
 	ServicePromises = true,
-	Middleware = nil,
 	PerServiceMiddleware = {},
 	DeterministicStart = false,
-	OnStartError = nil,
 }
 
 local selectedOptions = nil
@@ -60,12 +58,6 @@ local started = false
 local startedComplete = false
 local onStartedComplete = Instance.new("BindableEvent")
 
-local function DoesControllerExist(controllerName: string): boolean
-	local controller: Controller? = controllers[controllerName]
-
-	return controller ~= nil
-end
-
 local function GetServicesFolder()
 	if not servicesFolder then
 		servicesFolder = (script.Parent :: Instance):WaitForChild("Services")
@@ -74,20 +66,16 @@ local function GetServicesFolder()
 	return servicesFolder
 end
 
-local function GetMiddlewareForService(serviceName: string)
-	local knitMiddleware = if selectedOptions.Middleware ~= nil then selectedOptions.Middleware else {}
-	local serviceMiddleware = selectedOptions.PerServiceMiddleware[serviceName]
-
-	return if serviceMiddleware ~= nil then serviceMiddleware else knitMiddleware
-end
-
 local function BuildService(serviceName: string)
-	local folder = GetServicesFolder()
-	local middleware = GetMiddlewareForService(serviceName)
-	local clientComm = ClientComm.new(folder, selectedOptions.ServicePromises, serviceName)
-	local service = clientComm:BuildObject(middleware.Inbound, middleware.Outbound)
+	local middleware = selectedOptions.PerServiceMiddleware[serviceName] or selectedOptions.Middleware or {}
+	local clientComm = ClientComm.new(GetServicesFolder(), selectedOptions.ServicePromises, serviceName)
 
-	services[serviceName] = service
+	-- ClientComm.new can yield, so a concurrent caller may have built the service already.
+	local service = services[serviceName]
+	if service == nil then
+		service = clientComm:BuildObject(middleware.Inbound, middleware.Outbound)
+		services[serviceName] = service
+	end
 
 	return service
 end
@@ -96,7 +84,7 @@ local function createController(controllerDef: ControllerDef): Controller
 	assert(type(controllerDef) == "table", `Controller must be a table; got {type(controllerDef)}`)
 	assert(type(controllerDef.Name) == "string", `Controller.Name must be a string; got {type(controllerDef.Name)}`)
 	assert(#controllerDef.Name > 0, "Controller.Name must be a non-empty string")
-	assert(not DoesControllerExist(controllerDef.Name), `Controller "{controllerDef.Name}" already exists`)
+	assert(controllers[controllerDef.Name] == nil, `Controller "{controllerDef.Name}" already exists`)
 	assert(not started, `Controllers cannot be created after calling "Knit.Start()"`)
 
 	local controller = controllerDef :: Controller
@@ -116,26 +104,12 @@ end
 function KnitClient.AddControllers(parent: Instance, predicate: ((ModuleScript) -> boolean)?): { Controller }
 	assert(not started, `Controllers cannot be added after calling "Knit.Start()"`)
 
-	local addedControllers = {}
-	for _, v in parent:GetChildren() do
-		if not v:IsA("ModuleScript") then
-			continue
-		end
-
-		if predicate and not predicate(v) then
-			continue
-		end
-
-		local controllerDef: ControllerDef = require(v)
-		local controller: Controller = createController(controllerDef)
-		table.insert(addedControllers, controller)
-	end
-
-	return addedControllers
+	return KnitShared.loadModules(parent, createController, predicate, { MaxDepth = 1 })
 end
 
 --[=[
 	Requires all the modules that are descendants of the given parent.
+	Modules nested inside of another ModuleScript are not loaded.
 	Optionally, a predicate function can be passed in order to filter
 	which controllers are added.
 
@@ -150,47 +124,14 @@ end
 ]=]
 function KnitClient.AddControllersDeep(
 	parent: Instance,
-	predicateOrOptions: (
-		((ModuleScript, Instance, number, string) -> boolean) | DeepSearchOptions | nil
-	)?,
+	predicateOrOptions: (DeepPredicateFn | DeepSearchOptions)?,
 	options: DeepSearchOptions?
 ): { Controller }
 	assert(not started, `Controllers cannot be added after calling "Knit.Start()"`)
 
-	local predicate, deepSearchOptions =
-		KnitShared.parseDeepSearchArgs(predicateOrOptions, options, "AddControllersDeep")
-	local maxDepth = if deepSearchOptions and deepSearchOptions.MaxDepth then deepSearchOptions.MaxDepth else math.huge
-	local ignoreFolderPatterns = if deepSearchOptions and deepSearchOptions.IgnoreFolderPatterns
-		then deepSearchOptions.IgnoreFolderPatterns
-		else {}
+	local predicate, searchOptions = KnitShared.parseDeepSearchArgs(predicateOrOptions, options, "AddControllersDeep")
 
-	local addedControllers = {}
-
-	local function walk(node: Instance, depth: number, path: string)
-		if depth > maxDepth then
-			return
-		end
-
-		for _, child in node:GetChildren() do
-			local childPath = if path == "" then child.Name else `{path}/{child.Name}`
-
-			if child:IsA("ModuleScript") then
-				if predicate and not predicate(child, node, depth, childPath) then
-					continue
-				end
-
-				local controllerDef: ControllerDef = require(child)
-				local controller: Controller = createController(controllerDef)
-				table.insert(addedControllers, controller)
-			elseif not KnitShared.shouldIgnoreFolder(child, ignoreFolderPatterns) then
-				walk(child, depth + 1, childPath)
-			end
-		end
-	end
-
-	walk(parent, 1, "")
-
-	return addedControllers
+	return KnitShared.loadModules(parent, createController, predicate, searchOptions)
 end
 
 --[=[
@@ -212,7 +153,7 @@ end
 			MyProperty = Knit.CreateProperty("Hello"),
 		},
 	}
-	function MyService:AddOne(player, number)
+	function MyService.Client:AddOne(player, number)
 		return number + 1
 	end
 
@@ -222,7 +163,7 @@ end
 	local MyService = Knit.GetService("MyService")
 
 	-- Call a method:
-	local num = MyService:AddOne(5) --> 6
+	MyService:AddOne(5):andThen(print) --> 6
 
 	-- Fire a signal to the server:
 	MyService.MySignal:Fire("Hello")
@@ -303,26 +244,16 @@ function KnitClient.Start(options: KnitClientOptions?)
 		return Promise.reject("Knit already started")
 	end
 
-	selectedOptions = KnitShared.resolveStartOptions(options, defaultOptions)
-
-	if selectedOptions.PerServiceMiddleware == nil then
-		selectedOptions.PerServiceMiddleware = {}
-	end
-
+	local resolvedOptions = KnitShared.resolveStartOptions(options, defaultOptions)
 	assert(
-		type(selectedOptions.ServicePromises) == "boolean",
-		`KnitOptions.ServicePromises must be a boolean if provided; got {type(selectedOptions.ServicePromises)}`
+		type(resolvedOptions.ServicePromises) == "boolean",
+		`KnitOptions.ServicePromises must be a boolean if provided; got {type(resolvedOptions.ServicePromises)}`
 	)
 	assert(
-		type(selectedOptions.PerServiceMiddleware) == "table",
-		`KnitOptions.PerServiceMiddleware must be a table if provided; got {type(selectedOptions.PerServiceMiddleware)}`
+		type(resolvedOptions.PerServiceMiddleware) == "table",
+		`KnitOptions.PerServiceMiddleware must be a table if provided; got {type(resolvedOptions.PerServiceMiddleware)}`
 	)
-
-	KnitShared.validateStartOptions(selectedOptions)
-
-	KnitShared.validateMiddleware(selectedOptions.Middleware, "KnitOptions.Middleware")
-
-	for serviceName, middleware in selectedOptions.PerServiceMiddleware do
+	for serviceName, middleware in resolvedOptions.PerServiceMiddleware do
 		assert(
 			type(serviceName) == "string",
 			`KnitOptions.PerServiceMiddleware keys must be strings; got {type(serviceName)}`
@@ -332,28 +263,20 @@ function KnitClient.Start(options: KnitClientOptions?)
 
 	local orderedControllers = KnitShared.resolveDependencyOrder(controllerOrder, controllers, "controller")
 
+	selectedOptions = resolvedOptions
 	started = true
 
 	table.freeze(controllers)
 	table.freeze(controllerOrder)
 
-	return KnitShared.runKnitInitSequential(orderedControllers, "controller", selectedOptions.OnStartError)
-		:andThen(function()
-			if selectedOptions.DeterministicStart then
-				return KnitShared.runKnitStartTracked(orderedControllers, "controller", selectedOptions.OnStartError)
-			else
-				KnitShared.runKnitStartFireAndForget(orderedControllers, "controller", selectedOptions.OnStartError)
-				return Promise.resolve()
-			end
-		end)
-		:andThen(function()
-			startedComplete = true
-			onStartedComplete:Fire()
+	return KnitShared.runLifecycle(orderedControllers, "controller", selectedOptions):andThen(function()
+		startedComplete = true
+		onStartedComplete:Fire()
 
-			task.defer(function()
-				onStartedComplete:Destroy()
-			end)
+		task.defer(function()
+			onStartedComplete:Destroy()
 		end)
+	end)
 end
 
 --[=[

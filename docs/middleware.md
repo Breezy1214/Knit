@@ -131,7 +131,7 @@ end
 
 function MyClass.deserialize(data)
     local myClass = MyClass.new()
-    myClass.SomeData = data
+    myClass.SomeData = data.D
     return myClass
 end
 

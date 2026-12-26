@@ -85,7 +85,7 @@ Other services can listen for this event:
 
 ```lua
 function SomeOtherService:KnitStart()
-    local PointsService = require("PointsService")
+    local PointsService = require(path.to.PointsService)
     PointsService.PointsChanged:Connect(function(player, points)
         print("Points changed for " .. player.Name .. ":", points)
     end)
@@ -247,6 +247,48 @@ end)
 ```
 
 > See the [RemoteProperty](https://sleitnick.github.io/RbxUtil/api/RemoteProperty) and [ClientRemoteProperty](https://sleitnick.github.io/RbxUtil/api/ClientRemoteProperty) documentation for the full API.
+
+### Typed Client Access (Optional)
+
+`Knit.GetService()` is untyped on the client by default. For autocomplete and type checking, derive the client's type from the server module with `Knit.ClientOf`:
+
+```lua
+local ServerScriptService = game:GetService("ServerScriptService")
+
+type PointsService = Knit.ClientOf<typeof(require(ServerScriptService.Services.PointsService))>
+
+local PointsService: PointsService = Knit.GetService("PointsService")
+
+PointsService:GetPoints():andThen(function(points)
+    print(points + 1) -- points is a number
+end)
+```
+
+The `require` inside `typeof` is only read by the type checker. It never runs, so no server code is loaded on the client.
+
+Methods are typed from their annotations on the server. Signals and properties need a cast, since Knit cannot tell what they will carry:
+
+```lua
+local PointsService = {
+    Name = "PointsService",
+    Client = {
+        PointsChanged = Knit.CreateSignal() :: Knit.RemoteSignal<number>,
+        Points = Knit.CreateProperty(0) :: Knit.RemoteProperty<number>,
+    },
+}
+
+function PointsService.Client:GetPoints(player: Player): number
+    return self.Server:GetPoints(player)
+end
+```
+
+Limitations:
+
+- `ClientOf` requires the new Luau type solver.
+- Methods are typed as returning promises, so it does not match `ServicePromises = false`.
+- Changes made to arguments or results by middleware are not reflected.
+
+> **Note:** If your build processes Knit's source with [darklua](https://darklua.com), use version 0.18 or later. Earlier versions cannot parse type functions, even if you do not use `ClientOf`.
 
 ---
 

@@ -11,12 +11,8 @@ export type DeepPredicateFn = Types.DeepPredicateFn
 export type DeepSearchOptions = Types.DeepSearchOptions
 
 local defaultOptions: KnitServerOptions = {
-	Middleware = nil,
 	DeterministicStart = false,
-	OnStartError = nil,
 }
-
-local selectedOptions = nil
 
 --[=[
 	@class KnitServer
@@ -49,20 +45,18 @@ local KnitServer = {}
 ]=]
 KnitServer.Util = (script.Parent :: Instance).Parent
 
-local SIGNAL_MARKER = newproxy(true)
-getmetatable(SIGNAL_MARKER).__tostring = function(): string
-	return "SIGNAL_MARKER"
+local function createMarker(name: string)
+	local marker = newproxy(true)
+	getmetatable(marker).__tostring = function(): string
+		return name
+	end
+
+	return marker
 end
 
-local UNRELIABLE_SIGNAL_MARKER = newproxy(true)
-getmetatable(UNRELIABLE_SIGNAL_MARKER).__tostring = function(): string
-	return "UNRELIABLE_SIGNAL_MARKER"
-end
-
-local PROPERTY_MARKER = newproxy(true)
-getmetatable(PROPERTY_MARKER).__tostring = function(): string
-	return "PROPERTY_MARKER"
-end
+local SIGNAL_MARKER = createMarker("SIGNAL_MARKER")
+local UNRELIABLE_SIGNAL_MARKER = createMarker("UNRELIABLE_SIGNAL_MARKER")
+local PROPERTY_MARKER = createMarker("PROPERTY_MARKER")
 
 local knitRepServiceFolder: Folder = Instance.new("Folder")
 knitRepServiceFolder.Name = "Services"
@@ -78,34 +72,47 @@ local started: boolean = false
 local startedComplete: boolean = false
 local onStartedComplete: BindableEvent = Instance.new("BindableEvent")
 
-local function DoesServiceExist(serviceName: string): boolean
-	local service: Service? = services[serviceName]
-
-	return service ~= nil
-end
-
 local function createService(serviceDef: ServiceDef): Service
 	assert(type(serviceDef) == "table", `Service must be a table; got {type(serviceDef)}`)
 	assert(type(serviceDef.Name) == "string", `Service.Name must be a string; got {type(serviceDef.Name)}`)
 	assert(#serviceDef.Name > 0, "Service.Name must be a non-empty string")
-	assert(not DoesServiceExist(serviceDef.Name), `Service "{serviceDef.Name}" already exists`)
+	assert(services[serviceDef.Name] == nil, `Service "{serviceDef.Name}" already exists`)
 	assert(not started, `Services cannot be created after calling "Knit.Start()"`)
 
 	local service = serviceDef
 	service.KnitComm = ServerComm.new(knitRepServiceFolder, serviceDef.Name)
 
 	if type(service.Client) ~= "table" then
-		service.Client = { Server = service }
-	else
-		if service.Client.Server ~= service then
-			service.Client.Server = service
-		end
+		service.Client = {}
 	end
+	service.Client.Server = service
 
 	services[service.Name] = service
 	table.insert(serviceOrder, service)
 
 	return service
+end
+
+local function bindRemotes(service: Service, knitMiddleware: MiddlewareServer)
+	KnitShared.validateMiddleware(service.Middleware, `Service "{service.Name}" middleware`)
+
+	local middleware = service.Middleware or {}
+	local inbound = middleware.Inbound or knitMiddleware.Inbound
+	local outbound = middleware.Outbound or knitMiddleware.Outbound
+	service.Middleware = nil
+
+	local client, comm = service.Client, service.KnitComm
+	for k, v in client do
+		if type(v) == "function" then
+			comm:WrapMethod(client, k, inbound, outbound)
+		elseif v == SIGNAL_MARKER then
+			client[k] = comm:CreateSignal(k, false, inbound, outbound)
+		elseif v == UNRELIABLE_SIGNAL_MARKER then
+			client[k] = comm:CreateSignal(k, true, inbound, outbound)
+		elseif type(v) == "table" and v[1] == PROPERTY_MARKER then
+			client[k] = comm:CreateProperty(k, v[2], inbound, outbound)
+		end
+	end
 end
 
 --[=[
@@ -118,26 +125,12 @@ end
 function KnitServer.AddServices(parent: Instance, predicate: ((ModuleScript) -> boolean)?): { Service }
 	assert(not started, `Services cannot be added after calling "Knit.Start()"`)
 
-	local addedServices = {}
-	for _, v in parent:GetChildren() do
-		if not v:IsA("ModuleScript") then
-			continue
-		end
-
-		if predicate and not predicate(v) then
-			continue
-		end
-
-		local serviceDef: ServiceDef = require(v)
-		local service: Service = createService(serviceDef)
-		table.insert(addedServices, service)
-	end
-
-	return addedServices
+	return KnitShared.loadModules(parent, createService, predicate, { MaxDepth = 1 })
 end
 
 --[=[
 	Requires all the modules that are descendants of the given parent.
+	Modules nested inside of another ModuleScript are not loaded.
 	Optionally, a predicate function can be passed in order to filter
 	which services are added.
 
@@ -152,7 +145,7 @@ end
 
 	```lua
 	Knit.AddServicesDeep(somewhere.Services, function(service)
-		return string.find(service.Name, "Service")
+		return string.find(service.Name, "Service") ~= nil
 	end)
 
 	Knit.AddServicesDeep(somewhere.Services, {
@@ -163,46 +156,14 @@ end
 ]=]
 function KnitServer.AddServicesDeep(
 	parent: Instance,
-	predicateOrOptions: (
-		((ModuleScript, Instance, number, string) -> boolean) | DeepSearchOptions | nil
-	)?,
+	predicateOrOptions: (DeepPredicateFn | DeepSearchOptions)?,
 	options: DeepSearchOptions?
 ): { Service }
 	assert(not started, `Services cannot be added after calling "Knit.Start()"`)
 
-	local predicate, deepSearchOptions = KnitShared.parseDeepSearchArgs(predicateOrOptions, options, "AddServicesDeep")
-	local maxDepth = if deepSearchOptions and deepSearchOptions.MaxDepth then deepSearchOptions.MaxDepth else math.huge
-	local ignoreFolderPatterns = if deepSearchOptions and deepSearchOptions.IgnoreFolderPatterns
-		then deepSearchOptions.IgnoreFolderPatterns
-		else {}
+	local predicate, searchOptions = KnitShared.parseDeepSearchArgs(predicateOrOptions, options, "AddServicesDeep")
 
-	local addedServices = {}
-
-	local function walk(node: Instance, depth: number, path: string)
-		if depth > maxDepth then
-			return
-		end
-
-		for _, child in node:GetChildren() do
-			local childPath = if path == "" then child.Name else `{path}/{child.Name}`
-
-			if child:IsA("ModuleScript") then
-				if predicate and not predicate(child, node, depth, childPath) then
-					continue
-				end
-
-				local serviceDef: ServiceDef = require(child)
-				local service: Service = createService(serviceDef)
-				table.insert(addedServices, service)
-			elseif not KnitShared.shouldIgnoreFolder(child, ignoreFolderPatterns) then
-				walk(child, depth + 1, childPath)
-			end
-		end
-	end
-
-	walk(parent, 1, "")
-
-	return addedServices
+	return KnitShared.loadModules(parent, createService, predicate, searchOptions)
 end
 
 --[=[
@@ -210,9 +171,14 @@ end
 ]=]
 function KnitServer.GetService(serviceName: string): Service
 	assert(started, "Cannot call GetService until Knit has been started")
-	assert(type(serviceName) == "string", `ServiceName must be a string; got {type(serviceName)}`)
 
-	return assert(services[serviceName], `Could not find service "{serviceName}"`) :: Service
+	local service = services[serviceName]
+	if service then
+		return service
+	end
+
+	assert(type(serviceName) == "string", `ServiceName must be a string; got {type(serviceName)}`)
+	error(`Could not find service "{serviceName}"`, 2)
 end
 
 --[=[
@@ -248,7 +214,7 @@ end
 	end
 	```
 ]=]
-function KnitServer.CreateSignal()
+function KnitServer.CreateSignal(): any
 	return SIGNAL_MARKER
 end
 
@@ -268,11 +234,11 @@ end
 	useful for events that are not crucial for gameplay, since the
 	delivery of the events may occur out of order or not at all.
 
-	See  the documentation for [UnreliableRemoteEvents](https://create.roblox.com/docs/reference/engine/classes/UnreliableRemoteEvent)
+	See the documentation for [UnreliableRemoteEvents](https://create.roblox.com/docs/reference/engine/classes/UnreliableRemoteEvent)
 	for more info.
 	:::
 ]=]
-function KnitServer.CreateUnreliableSignal()
+function KnitServer.CreateUnreliableSignal(): any
 	return UNRELIABLE_SIGNAL_MARKER
 end
 
@@ -305,7 +271,7 @@ end
 	end
 	```
 ]=]
-function KnitServer.CreateProperty(initialValue: any)
+function KnitServer.CreateProperty(initialValue: any): any
 	return { PROPERTY_MARKER, initialValue }
 end
 
@@ -348,11 +314,7 @@ function KnitServer.Start(options: KnitServerOptions?)
 		return Promise.reject("Knit already started")
 	end
 
-	selectedOptions = KnitShared.resolveStartOptions(options, defaultOptions)
-
-	KnitShared.validateStartOptions(selectedOptions)
-	KnitShared.validateMiddleware(selectedOptions.Middleware, "KnitOptions.Middleware")
-
+	local selectedOptions = KnitShared.resolveStartOptions(options, defaultOptions)
 	local orderedServices = KnitShared.resolveDependencyOrder(serviceOrder, services, "service")
 
 	started = true
@@ -360,51 +322,24 @@ function KnitServer.Start(options: KnitServerOptions?)
 	table.freeze(services)
 	table.freeze(serviceOrder)
 
-	return Promise.new(function(resolve)
-		local knitMiddleware = if selectedOptions.Middleware ~= nil then selectedOptions.Middleware else {}
+	return Promise.try(function()
+		local knitMiddleware = selectedOptions.Middleware or {}
 
 		for _, service in orderedServices do
-			KnitShared.validateMiddleware(service.Middleware, `Service "{service.Name}" middleware`)
-
-			local middleware = if service.Middleware ~= nil then service.Middleware else {}
-			local inbound = if middleware.Inbound ~= nil then middleware.Inbound else knitMiddleware.Inbound
-			local outbound = if middleware.Outbound ~= nil then middleware.Outbound else knitMiddleware.Outbound
-
-			service.Middleware = nil
-
-			for k, v in service.Client do
-				if type(v) == "function" then
-					service.KnitComm:WrapMethod(service.Client, k, inbound, outbound)
-				elseif v == SIGNAL_MARKER then
-					service.Client[k] = service.KnitComm:CreateSignal(k, false, inbound, outbound)
-				elseif v == UNRELIABLE_SIGNAL_MARKER then
-					service.Client[k] = service.KnitComm:CreateSignal(k, true, inbound, outbound)
-				elseif type(v) == "table" and v[1] == PROPERTY_MARKER then
-					service.Client[k] = service.KnitComm:CreateProperty(k, v[2], inbound, outbound)
-				end
-			end
+			bindRemotes(service, knitMiddleware)
 		end
 
-		resolve(KnitShared.runKnitInitSequential(orderedServices, "service", selectedOptions.OnStartError))
+		return KnitShared.runLifecycle(orderedServices, "service", selectedOptions)
+	end):andThen(function()
+		startedComplete = true
+		onStartedComplete:Fire()
+
+		task.defer(function()
+			onStartedComplete:Destroy()
+		end)
+
+		knitRepServiceFolder.Parent = script.Parent
 	end)
-		:andThen(function()
-			if selectedOptions.DeterministicStart then
-				return KnitShared.runKnitStartTracked(orderedServices, "service", selectedOptions.OnStartError)
-			else
-				KnitShared.runKnitStartFireAndForget(orderedServices, "service", selectedOptions.OnStartError)
-				return Promise.resolve()
-			end
-		end)
-		:andThen(function()
-			startedComplete = true
-			onStartedComplete:Fire()
-
-			task.defer(function()
-				onStartedComplete:Destroy()
-			end)
-
-			knitRepServiceFolder.Parent = script.Parent
-		end)
 end
 
 --[=[
@@ -414,7 +349,7 @@ end
 	that called `Start`.
 	```lua
 	Knit.OnStart():andThen(function()
-		local MyService = Knit.Services.MyService
+		local MyService = Knit.GetService("MyService")
 		MyService:DoSomething()
 	end):catch(warn)
 	```

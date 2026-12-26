@@ -64,6 +64,7 @@ local Knit = require(game:GetService("ReplicatedStorage").Packages.Knit)
 
 local MoneyService = {
     Name = "MoneyService",
+    Client = {},
 }
 
 -- Server-only methods (not accessible from clients)
@@ -107,8 +108,8 @@ local MoneyController = {
 
 function MoneyController:KnitStart()
     -- Knit.GetService is the standard way to access server services from the client.
-    -- Note: this returns a network proxy, so you will not get type information or
-    -- IntelliSense for the service's methods.
+    -- This returns an untyped network proxy. See "Typed Client Access" in
+    -- docs/services.md for opt-in type information and IntelliSense.
     local MoneyService = Knit.GetService("MoneyService")
 
     MoneyService:GetMoney():andThen(function(money: number)
@@ -140,7 +141,7 @@ Knit.AddServicesDeep(game.ServerScriptService, function(moduleScript, parent, de
     return moduleScript.Name:match("Service$")
         and not moduleScript.Name:match("Test")
         and depth <= 3
-        and not path:match("/Legacy/")
+        and not path:match("Legacy/")
 end)
 
 -- Pass only scan options (no predicate)
@@ -283,7 +284,7 @@ local function authMiddleware(player: Player, args: {any}): (boolean, ...any)
     if not player:GetAttribute("IsAuthenticated") then
         return false -- Block the request
     end
-    return true, unpack(args)
+    return true
 end
 
 Knit.Start({
