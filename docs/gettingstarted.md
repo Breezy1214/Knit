@@ -53,6 +53,7 @@ local Knit = require(game:GetService("ReplicatedStorage").Packages.Knit)
 
 local MoneyService = {
     Name = "MoneyService",
+    Client = {},
 }
 
 function MoneyService:GetMoney(player)
@@ -66,10 +67,18 @@ function MoneyService:GiveMoney(player, amount)
     someDataStore:SetAsync("money", money)
 end
 
-Knit.Start():catch(warn)
+return MoneyService
 ```
 
-> **Note:** In practice, services and controllers should be placed in their own ModuleScripts and required from a single bootstrap script. The examples here are consolidated for clarity.
+Place each service in its own ModuleScript, then register and start them from a single bootstrap script:
+
+```lua
+local Knit = require(game:GetService("ReplicatedStorage").Packages.Knit)
+
+Knit.AddServices(script.Parent.Services)
+
+Knit.Start():catch(warn)
+```
 
 ### Exposing Methods to Clients
 
@@ -112,7 +121,7 @@ When using `Knit.AddServicesDeep` or `Knit.AddControllersDeep`, a predicate func
 Knit.AddServicesDeep(game.ServerScriptService.Services, function(moduleScript, parent, depth, path)
     return moduleScript.Name:match("Service$")
         and depth <= 3
-        and not path:match("/Tests/")
+        and not path:match("Tests/")
 end, {
     MaxDepth = 4,
     IgnoreFolderPatterns = {"^Tests$", "^Dev$"},

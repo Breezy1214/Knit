@@ -11,7 +11,7 @@
 		"ReplicatedStorage": {
 			"$className": "ReplicatedStorage",
 			"Packages": {
-				"$className": "Folder",
+				"$path": "src/Packages",
 				"Knit": {
 					"$path": "src"
 				}

@@ -24,30 +24,17 @@ Bootstrap script:
 ```lua
 local Knit = require(game:GetService("ReplicatedStorage").Packages.Knit)
 
--- Option 1: Manual loop
-for _, v in script.Parent.Services:GetDescendants() do
-    if v:IsA("ModuleScript") then
-        require(v)
-    end
-end
-
-Knit.Start():catch(warn)
-```
-
-```lua
-local Knit = require(game:GetService("ReplicatedStorage").Packages.Knit)
-
--- Option 2: AddServices (direct children only)
+-- Option 1: AddServices (direct children only)
 Knit.AddServices(script.Parent.Services)
 
--- Option 3: AddServicesDeep (all descendants)
+-- Option 2: AddServicesDeep (all descendants)
 Knit.AddServicesDeep(script.Parent.OtherServices)
 
--- Option 4: AddServicesDeep with filtering
+-- Option 3: AddServicesDeep with filtering
 Knit.AddServicesDeep(script.Parent.OtherServices, function(moduleScript, parent, depth, path)
     return moduleScript.Name:match("Service$")
         and depth <= 3
-        and not path:match("/Tests/")
+        and not path:match("Tests/")
 end, {
     IgnoreFolderPatterns = {"^Tests$", "^Dev$"},
 })

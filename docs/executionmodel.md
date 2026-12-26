@@ -19,7 +19,7 @@ The execution model defines the initialization sequence and lifecycle of Knit:
 
 ### Recommended Script Layout
 
-On the server, use a single Script in ServerScriptService. On the client, use a single LocalScript in PlayerStarterScripts. Both follow this pattern:
+On the server, use a single Script in ServerScriptService. On the client, use a single LocalScript in StarterPlayerScripts. Both follow this pattern:
 
 ```lua
 local Knit = require(game:GetService("ReplicatedStorage").Packages.Knit)

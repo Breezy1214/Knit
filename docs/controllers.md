@@ -121,7 +121,7 @@ end)
 
 ## Server Communication
 
-Controllers access server-side services via `Knit.GetService()`. This returns a network proxy that mirrors the service's `Client` table -- methods, signals, and properties are all available. Note that because this is a runtime proxy, you will not get type information or IntelliSense for the service's API.
+Controllers access server-side services via `Knit.GetService()`. This returns a network proxy that mirrors the service's `Client` table -- methods, signals, and properties are all available. It is untyped by default; see [Typed Client Access](services.md#typed-client-access-optional) for type information and IntelliSense.
 
 See the [Services: Client Communication](services.md#client-communication) section for details on what services can expose.
 
